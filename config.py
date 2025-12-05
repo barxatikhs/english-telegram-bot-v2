@@ -2,16 +2,16 @@ import os
 import json
 from dotenv import load_dotenv
 
-# 1. Загружаем переменные из .env файла
+# переменные из .env файла
 load_dotenv()
 
-# 2. Токен бота от @BotFather
+# 2. токен бота 
 TOKEN = os.getenv('BOT_TOKEN')
 
-# 3. Ваш ID в Telegram
+# 3. мой админский ID в Telegram
 ADMIN_ID = int(os.getenv('ADMIN_ID', 0))
 
-# 4. Название Google Sheets таблицы
+# 4. на будущее тут будет название гугл щитс таблицы
 SHEET_NAME = os.getenv('SHEET_NAME', 'BOT_FOR_ENGLISH')
 
 # 5. Google Sheets credentials
