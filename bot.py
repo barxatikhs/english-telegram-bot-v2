@@ -12,8 +12,23 @@ from telegram.ext import (
     ConversationHandler,
     filters,
 )
-
+import pytesseract
 import config
+pytesseract.pytesseract.tesseract_cmd = config.TESSERACT_PATH
+from PIL import Image
+import io
+
+import tempfile
+import os
+
+import openai
+
+try:
+    import whisper
+    WHISPER_AVAILABLE = True
+except ImportError:
+    WHISPER_AVAILABLE = False
+    print("⚠️  Whisper не установлен. Установи: pip install openai-whisper")
 
 # настраиваем логирование 
 logging.basicConfig(
@@ -25,13 +40,68 @@ logger = logging.getLogger(__name__)
 # состояния для ConversationHandler
 ADD_ENGLISH, ADD_RUSSIAN, CHOOSE_STUDENT, CONFIRM_WORD = range(4)
 
-# временное хранилище данных - пока работаем без google sheets 
+# кодик для генерации заданий
+class OpenRouterLLM:
+    def __init__(self, api_key):
+        self.api_key = api_key
+        self.base_url = "https://openrouter.ai/api/v1"
+        self.model = "meta-llama/llama-3.1-8b-instruct:free"
+    
+    def generate_exercise(self, word, translation):
+        prompt = f"""
+        ROLE: Ты ассистент преподавателя английского языка
+        CONTEXT: Студенты изучают новое слово
+        TASK: Создай интерактивное, интересное упражнение для слова
+        
+        Слово: {word} (перевод: {translation})
+        
+        Создай упражнение в формате:
+        
+        ## 📚 Слово: {word}
+        
+        ### 🇷🇺 Перевод:
+        {translation}
+        
+        ### 📖 Объяснение:
+        [Простое объяснение на русском]
+        
+        ### 💡 Примеры использования:
+        1. [Пример предложения на английском]
+        2. [Пример предложения на английском]
+        
+        ### 🎯 Упражнение:
+        [Задание для студента]
+        
+        Отвечай только на русском языке. Используй эмодзи для наглядности.
+        """
+        
+        client = openai.OpenAI(
+            base_url=self.base_url,
+            api_key=self.api_key
+        )
+        
+        response = client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": "Ты преподаватель английского языка."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.7,
+            max_tokens=1000
+        )
+        
+        return response.choices[0].message.content
 
+
+llm = OpenRouterLLM(config.OPENROUTER_API_KEY)
+
+# временное хранилище данных - пока работаем без google sheets 
+class Storage:
     def __init__(self):
         self.students: Dict[int, Dict] = {}  # student_id -> student_info
         self.words: List[Dict] = []  # список слов
         self.pending_words: Dict[int, Dict] = {}  # временное хранение слов при добавлении
-    
+          
     def add_student(self, student_id: int, username: str, first_name: str):
         """Добавление студента в хранилище"""
         self.students[student_id] = {
@@ -49,16 +119,8 @@ ADD_ENGLISH, ADD_RUSSIAN, CHOOSE_STUDENT, CONFIRM_WORD = range(4)
         word_data['id'] = len(self.words) + 1
         word_data['added_date'] = datetime.now().strftime("%Y-%m-%d %H:%M")
         self.words.append(word_data)
-        logger.info(f"Добавлено слово: {word_data['russian']} -> {word_data['english']}")
+        logger.info(f"Добавлено слово: {word_data.get('russian', '')} -> {word_data.get('english', '')}")
         return word_data['id']
-    
-    def get_student_stats(self, student_id: int) -> Optional[Dict]:
-        """Получение статистики студента"""
-        return self.students.get(student_id)
-    
-    def get_words_for_student(self, student_id: int) -> List[Dict]:
-        """Получение слов, отправленных студенту"""
-        return [w for w in self.words if w.get('student_id') == student_id]
 
 # создаем экземпляр хранилища
 storage = Storage()
@@ -72,14 +134,51 @@ QUESTION_TEMPLATES = [
     "Перевод слова '{word}' на английский:"
 ]
 
-# клавиатура для админа в самом ботике
+#  клавиатура для админа
 ADMIN_KEYBOARD = ReplyKeyboardMarkup([
-    ['➕ Добавить слово', '👥 Студенты'],
-    ['📊 Статистика', '📝 Отправить задание'],
-    ['❓ Помощь']
-], resize_keyboard=True, input_field_placeholder='Выберите действие...')
+    ['➕ Добавить слово', '🎤 Аудио в текст'],
+    ['🖼️ OCR (текст с фото)', '🧠 Сгенерировать упражнение'],  
+    ['👥 Студенты', '📊 Статистика'],
+    ['📝 Отправить задание', '❓ Помощь']
+], resize_keyboard=True, input_field_placeholder='Выберите действие...') 
 
 # ОСНОВНЫЕ КОМАНДЫ 
+
+# Эта функция должна быть в разделе с другими async def функциями
+async def generate_word_exercise(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Генерация упражнения для слова через LLM"""
+    if update.effective_user.id != config.ADMIN_ID:
+        return
+    
+    # Получаем последнее добавленное слово
+    if not storage.words:
+        await update.message.reply_text("❌ Сначала добавьте слова!", reply_markup=ADMIN_KEYBOARD)
+        return
+    
+    word_data = storage.words[-1]  # Последнее слово
+    word = word_data['english']
+    translation = word_data['russian']
+    
+    status_msg = await update.message.reply_text("🧠 Генерирую упражнение...")
+    
+    try:
+        exercise = llm.generate_exercise(word, translation)
+        
+        await status_msg.edit_text(
+            f"✅ **Упражнение готово!**\n\n{exercise}",
+            parse_mode='Markdown',
+            reply_markup=ADMIN_KEYBOARD
+        )
+        
+        # Сохраняем упражнение
+        word_data['exercise'] = exercise
+        
+    except Exception as e:
+        logger.error(f"Ошибка генерации: {e}")
+        await status_msg.edit_text(
+            f"❌ Ошибка: {str(e)[:200]}",
+            reply_markup=ADMIN_KEYBOARD
+        )
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработчик команды /start"""
@@ -581,6 +680,269 @@ async def handle_admin_to_student(update: Update, context: ContextTypes.DEFAULT_
                 reply_markup=ADMIN_KEYBOARD
             )
 
+async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка аудио сообщений и кнопки аудио"""
+    
+    if update.effective_user.id != config.ADMIN_ID:
+        return
+    
+    # Обработка кнопки меню
+    if update.message.text and "🎤 Аудио в текст" in update.message.text:
+        await update.message.reply_text(
+            "🎤 <b>Распознавание английского аудио</b>\n\n"
+            "Отправьте мне:\n"
+            "• 🎤 Голосовое сообщение (работает!)\n"
+            "• 📁 Аудиофайл (MP3, WAV, M4A, OGG, FLAC)\n\n"
+            "<i>Поддерживаемые форматы: MP3, WAV, OGG, M4A, FLAC, AAC</i>\n"
+            "<i>Максимальная длина: 5 минут</i>\n"
+            "<i>Язык: только английский</i>",
+            parse_mode='HTML'
+        )
+        return
+    
+    status_msg = None
+    
+    try:
+        import os
+        import whisper
+        
+        # 1. Определяем тип сообщения
+        if update.message.voice:
+            # Голосовое сообщение
+            audio_file = await update.message.voice.get_file()
+            file_type = "голосовое сообщение"
+            file_path = "voice.ogg"
+            status_msg = await update.message.reply_text("🎧 Обрабатываю голосовое сообщение...")
+            
+        elif update.message.audio:
+            # Аудиофайл
+            audio_file = await update.message.audio.get_file()
+            file_type = "аудиофайл"
+            
+            # Получаем имя файла безопасно
+            if hasattr(update.message.audio, 'file_name') and update.message.audio.file_name:
+                file_name = update.message.audio.file_name
+                # Простое получение расширения
+                if '.' in file_name:
+                    ext = '.' + file_name.rsplit('.', 1)[-1].lower()
+                else:
+                    ext = '.mp3'
+                file_path = f"audio{ext}"
+            else:
+                file_path = "audio.mp3"
+                
+            status_msg = await update.message.reply_text(f"🎧 Обрабатываю аудиофайл...")
+            
+        else:
+            # Не аудио
+            return
+        
+        # 2. Скачиваем файл
+        await audio_file.download_to_drive(file_path)
+        
+        # 3. Проверяем файл
+        if not os.path.exists(file_path):
+            if status_msg:
+                await status_msg.edit_text("❌ Не удалось скачать файл")
+            return
+            
+        file_size = os.path.getsize(file_path)
+        if file_size == 0:
+            os.unlink(file_path)
+            if status_msg:
+                await status_msg.edit_text("❌ Файл пустой")
+            return
+        
+        # 4. Распознаем (простая версия, без конвертации)
+        if status_msg:
+            await status_msg.edit_text("🎧 Распознаю текст...")
+        
+        model = whisper.load_model("tiny")
+        result = model.transcribe(file_path, language='en')
+        text = result["text"].strip()
+        
+        # 5. Отправляем результат
+        if text:
+            duration = result.get('duration', 0)
+            word_count = len(text.split())
+            
+            response = (
+                f"✅ **{file_type} распознано успешно!**\n\n"
+                f"📝 **Текст:**\n{text}\n\n"
+                f"📊 **Статистика:**\n"
+                f"• Тип: {file_type}\n"
+                f"• Длительность: {duration:.1f} сек\n"
+                f"• Слов: {word_count}\n"
+                f"• Символов: {len(text)}\n"
+                f"• Язык: английский"
+            )
+            
+            if status_msg:
+                await status_msg.edit_text(response, parse_mode='HTML')
+        else:
+            if status_msg:
+                await status_msg.edit_text("❌ Не удалось распознать текст")
+        
+        # 6. Удаляем файл
+        if os.path.exists(file_path):
+            os.unlink(file_path)
+            
+    except Exception as e:
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.error(f"Ошибка обработки аудио: {e}")
+        
+        if status_msg:
+            # Простое сообщение об ошибке
+            error_msg = f"❌ Ошибка: {str(e)[:150]}"
+            
+            # Полезные подсказки
+            if "unsupported audio format" in str(e).lower():
+                error_msg += "\n\n⚠️  Попробуйте конвертировать файл в MP3 или WAV"
+            elif "no module named 'whisper'" in str(e).lower():
+                error_msg = "❌ Whisper не установлен: pip install openai-whisper"
+            
+            await status_msg.edit_text(error_msg)
+
+async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка нажатий на кнопки"""
+    query = update.callback_query
+    await query.answer()
+    
+    user_id = update.effective_user.id
+    if user_id != config.ADMIN_ID:
+        await query.edit_message_text("Эта функция только для администратора!")
+        return
+    
+    if query.data == "copy_text":
+        text = context.user_data.get('last_transcription', '')
+        if text:
+            await query.edit_message_text(
+                f"📋 **Текст для копирования:**\n\n"
+                f"```\n{text}\n```\n\n"
+                f"Выделите и скопируйте текст выше",
+                parse_mode='Markdown'
+            )
+    
+    elif query.data == "send_to_student":
+        text = context.user_data.get('last_transcription', '')
+        if not text:
+            await query.edit_message_text("❌ Нет текста для отправки")
+            return
+        
+        # Здесь можно добавить логику отправки студентам
+        await query.edit_message_text("📤 Функция отправки студенту в разработке...")
+
+# ==================== OCR ФУНКЦИИ ====================
+
+async def handle_ocr_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка команды OCR из меню"""
+    if update.effective_user.id != config.ADMIN_ID:
+        return
+    
+    await update.message.reply_text(
+        "🖼️ **Распознавание текста с изображений**\n\n"
+        "Отправьте мне:\n"
+        "• 📷 Фотографию с текстом\n"
+        "• 🖼️ Изображение (JPG, PNG, BMP, TIFF)\n\n"
+        "<b>Поддерживаемые форматы:</b> JPG, PNG, BMP, TIFF\n"
+        "<b>Рекомендации:</b>\n"
+        "• Хорошее освещение\n"
+        "• Четкий шрифт\n"
+        "• Английский текст\n"
+        "• Прямой угол съемки\n\n"
+        "<i>Отправьте изображение прямо сейчас...</i>",
+        parse_mode='HTML'
+    )
+
+async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка изображений с текстом для распознавания"""
+    
+    if update.effective_user.id != config.ADMIN_ID:
+        return
+    
+    status_msg = await update.message.reply_text("🖼️ Начинаю обработку изображения...")
+    
+    try:
+        # Получаем файл изображения
+        if update.message.photo:
+            # Для фото берем самое большое изображение
+            photo_file = await update.message.photo[-1].get_file()
+            file_extension = ".jpg"
+        else:
+            await status_msg.edit_text("❌ Пожалуйста, отправьте изображение")
+            return
+        
+        # Скачиваем изображение
+        image_bytes = await photo_file.download_as_bytearray()
+        
+        # Преобразуем в объект изображения
+        image = Image.open(io.BytesIO(image_bytes))
+        
+        # Распознаем текст
+        await status_msg.edit_text("🔍 Распознаю текст...")
+        
+        # Используем Tesseract с английским языком
+        text = pytesseract.image_to_string(image, lang='eng')
+        
+        # Очищаем текст
+        text = text.strip()
+        
+        if not text:
+            await status_msg.edit_text("❌ Не удалось распознать текст на изображении")
+            return
+        
+        # Сохраняем текст в контексте
+        context.user_data['last_ocr_text'] = text
+        
+        # Формируем ответ
+        response = (
+            f"✅ **Текст успешно распознан!**\n\n"
+            f"📝 **Текст:**\n"
+            f"```\n{text}\n```\n\n"
+            f"📊 **Статистика:**\n"
+            f"• Символов: {len(text)}\n"
+            f"• Строк: {len(text.splitlines())}\n"
+            f"• Язык: английский"
+        )
+        
+        await status_msg.edit_text(response, parse_mode='Markdown')
+        
+    except Exception as e:
+        logger.error(f"Ошибка обработки изображения: {e}")
+        await status_msg.edit_text(f"❌ Ошибка: {str(e)[:200]}")
+
+async def handle_ocr_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка кнопок после распознавания OCR"""
+    if update.effective_user.id != config.ADMIN_ID:
+        return
+    
+    choice = update.message.text
+    
+    if choice == "📋 Скопировать текст":
+        text = context.user_data.get('last_ocr_text', '')
+        if text:
+            await update.message.reply_text(
+                f"📋 **Текст для копирования:**\n\n"
+                f"```\n{text}\n```\n\n"
+                f"Выделите и скопируйте текст выше",
+                parse_mode='Markdown',
+                reply_markup=ADMIN_KEYBOARD
+            )
+        else:
+            await update.message.reply_text("❌ Нет текста для копирования", reply_markup=ADMIN_KEYBOARD)
+
+async def quick_send_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Быстрая отправка текста студентам"""
+    if update.effective_user.id != config.ADMIN_ID:
+        return
+    
+    await update.message.reply_text(
+        "🎯 **Быстрая отправка текста**\n\n"
+        "Отправьте мне текст, который нужно разослать студентам",
+        reply_markup=ReplyKeyboardRemove()
+    )
+
 # ОСНОВНАЯ ФУНКЦИЯ 
 
 def main():
@@ -589,7 +951,7 @@ def main():
     # создаем Application
     application = Application.builder().token(config.TOKEN).build()
     
-    # сonversationHandler для добавления слов
+    # conversationHandler для добавления слов
     conv_handler = ConversationHandler(
         entry_points=[
             CommandHandler('add_word', admin_add_word),
@@ -628,10 +990,13 @@ def main():
     application.add_handler(MessageHandler(filters.Regex('^📊 Статистика$'), admin_stats))
     application.add_handler(MessageHandler(filters.Regex('^❓ Помощь$'), help_command))
     
+    # Кнопка для распознавания аудио
+    application.add_handler(MessageHandler(filters.Regex('^🎤 Аудио в текст$'), handle_audio))
+    
     # Обработка ответов студентов
     application.add_handler(
         MessageHandler(
-            filters.TEXT & ~filters.COMMAND & ~filters.Regex('^[➕👥📊📝❓❌✅👤👥]'),
+            filters.TEXT & ~filters.COMMAND & ~filters.Regex('^[➕🎤👥📊📝❓❌✅👤👥]'),
             handle_student_answer
         )
     )
@@ -644,10 +1009,50 @@ def main():
         )
     )
     
+    # Обработчик аудио сообщений
+    application.add_handler(
+        MessageHandler(
+            filters.VOICE | filters.AUDIO,
+            handle_audio
+        )
+    )
+    
+
+    # Обработчик для кнопок
+    from telegram.ext import CallbackQueryHandler
+    application.add_handler(CallbackQueryHandler(button_callback))
+
+    # Кнопка OCR в меню
+    application.add_handler(MessageHandler(filters.Regex('^🖼️ OCR'), handle_ocr_command))
+    
+    # Обработчик изображений
+    application.add_handler(
+    MessageHandler(
+        filters.PHOTO & filters.User(user_id=config.ADMIN_ID),
+        handle_image
+    )
+)
+    
+    # Кнопка быстрой отправки
+    application.add_handler(MessageHandler(filters.Regex('^🎯 Быстрая отправка$'), quick_send_command))
+
+    # Кнопка для генерации заданий
+    application.add_handler(
+    MessageHandler(filters.Regex('^🧠 Сгенерировать упражнение$'), generate_word_exercise)
+)
+
     # Запуск бота
     print("=" * 50)
     print("🤖 English Vocabulary Bot запущен!")
     print(f"👑 Админ ID: {config.ADMIN_ID}")
+    
+    # Информация о Whisper
+    if WHISPER_AVAILABLE:
+        print(f"🎤 Распознавание аудио: ВКЛЮЧЕНО (модель: {config.WHISPER_MODEL_SIZE})")
+    else:
+        print("⚠️  Распознавание аудио: ОТКЛЮЧЕНО (Whisper не установлен)")
+        print("   Установите: pip install openai-whisper")
+    
     print(f"📅 Дата: {datetime.now().strftime('%d.%m.%Y %H:%M')}")
     print("=" * 50)
     print("Логи:")

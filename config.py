@@ -8,6 +8,9 @@ load_dotenv()
 # 2. Токен бота от @BotFather
 TOKEN = os.getenv('BOT_TOKEN')
 
+# сразу задаем модель для виспера
+WHISPER_MODEL_SIZE = "tiny"
+
 # 3. Ваш ID в Telegram
 ADMIN_ID = int(os.getenv('ADMIN_ID', 0))
 
@@ -28,3 +31,7 @@ def get_google_creds():
     except json.JSONDecodeError as e:
         print(f"Ошибка парсинга GOOGLE_CREDS_JSON: {e}")
         return None
+
+OPENROUTER_API_KEY = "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"
+
+TESSERACT_PATH = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
