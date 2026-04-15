@@ -2,6 +2,9 @@ import logging
 import random
 from datetime import datetime
 from typing import Dict, List, Optional
+import sys
+import traceback
+import asyncio
 
 from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telegram.ext import (
@@ -22,6 +25,7 @@ import tempfile
 import os
 
 import openai
+from openai import OpenAI, APIError, Timeout, APIConnectionError
 
 try:
     import whisper
@@ -30,1034 +34,1259 @@ except ImportError:
     WHISPER_AVAILABLE = False
     print("⚠️  Whisper не установлен. Установи: pip install openai-whisper")
 
-# настраиваем логирование 
-logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
+# ==================== НАСТРОЙКА ЛОГИРОВАНИЯ ====================
+
+log_dir = "logs"
+if not os.path.exists(log_dir):
+    os.makedirs(log_dir)
+
+log_format = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+date_format = '%Y-%m-%d %H:%M:%S'
+
+file_handler = logging.FileHandler(
+    filename=f'logs/bot_{datetime.now().strftime("%Y%m%d_%H%M%S")}.log',
+    encoding='utf-8'
 )
+file_handler.setFormatter(logging.Formatter(log_format, date_format))
+
+console_handler = logging.StreamHandler(sys.stdout)
+console_handler.setFormatter(logging.Formatter(log_format, date_format))
+
+logging.basicConfig(
+    level=logging.DEBUG,
+    handlers=[file_handler, console_handler]
+)
+
 logger = logging.getLogger(__name__)
 
-# состояния для ConversationHandler
-ADD_ENGLISH, ADD_RUSSIAN, CHOOSE_STUDENT, CONFIRM_WORD = range(4)
+# ==================== СОСТОЯНИЯ ДЛЯ ДИАЛОГОВ ====================
 
-# кодик для генерации заданий
-class OpenRouterLLM:
+# Состояния для генерации упражнения
+WAITING_FOR_MATERIAL, CONFIRM_EXERCISE, EDIT_EXERCISE, CHOOSE_STUDENTS_FOR_EXERCISE = range(4)
+
+# Состояния для отправки задания
+CHOOSE_STUDENTS_FOR_TASK, CONFIRM_TASK = range(4, 6)
+
+# ==================== КЛАСС ДЛЯ ГЕНЕРАЦИИ УПРАЖНЕНИЙ ====================
+
+class ExerciseGenerator:
     def __init__(self, api_key):
         self.api_key = api_key
         self.base_url = "https://openrouter.ai/api/v1"
-        self.model = "meta-llama/llama-3.1-8b-instruct:free"
+        self.models = [
+    "arcee-ai/trinity-large-preview:free"
+]
+        logger.info("✅ ExerciseGenerator инициализирован")
     
-    def generate_exercise(self, word, translation):
+    def generate_exercise(self, material: str, task_type: str = "general"):
+        """Генерация упражнения на основе предоставленного материала"""
+        logger.info(f"🎯 Генерация упражнения для материала: {material[:50]}...")
+        
+        # Отладка ключа
+        if self.api_key:
+            logger.info(f"🔑 Ключ найден: {self.api_key[:10]}...{self.api_key[-5:]}")
+        else:
+            logger.error("❌ КЛЮЧ НЕ НАЙДЕН в config.py!")
+            return self._get_fallback_exercise(material)
+        
+        prompt = self._create_prompt(material, task_type)
+        
+        # Пробуем каждую модель по очереди
+        for model in self.models:
+            try:
+                logger.info(f"Пробуем модель: {model}")
+                
+                client = OpenAI(
+                    base_url=self.base_url,
+                    api_key=self.api_key,
+                    default_headers={
+                        "HTTP-Referer": "https://t.me/english_vocabulary_bot",
+                        "X-Title": "English Vocabulary Bot",
+                    },
+                    timeout=30.0
+                )
+                
+                logger.info(f"Отправка запроса к {self.base_url}")
+                
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": "Ты преподаватель английского языка. Создавай интересные, интерактивные упражнения для студентов. Используй эмодзи для наглядности."},
+                        {"role": "user", "content": prompt}
+                    ],
+                    temperature=0.7,
+                    max_tokens=1500
+                )
+                
+                result = response.choices[0].message.content
+                logger.info(f"✅ Упражнение сгенерировано успешно с моделью {model}")
+                return result
+                
+            except Exception as e:
+                logger.error(f"❌ Ошибка с моделью {model}: {str(e)}")
+                if "401" in str(e):
+                    logger.error("🚫 ОШИБКА 401: Проблема с API ключом!")
+                    logger.error("Проверьте ключ в config.py")
+                continue
+        
+        logger.error("❌ Все модели OpenRouter не сработали, использую запасной вариант")
+        return self._get_fallback_exercise(material)
+    
+    def _create_prompt(self, material: str, task_type: str) -> str:
+        """Создание промпта в зависимости от типа материала"""
+        base_prompt = f"""
+        ROLE: Ты опытный преподаватель английского языка
+        TASK: Создай интерактивное упражнение для студентов на основе предоставленного материала
+        
+        МАТЕРИАЛ:
+        {material}
+        
+        ТРЕБОВАНИЯ К УПРАЖНЕНИЮ:
+        1. Упражнение должно быть интересным и engaging
+        2. Используй разные форматы: вставь пропущенное слово, перефразируй, ответь на вопрос, составь предложение и т.д.
+        3. Добавь пояснения на русском языке
+        4. Используй эмодзи для наглядности
+        5. Укажи цель упражнения
+        6. Дай пример выполнения
+        
+        ФОРМАТ ОТВЕТА:
+        
+        ## 🎯 Упражнение
+        
+        ### 📚 Материал:
+        [Краткое описание материала]
+        
+        ### 💡 Цель:
+        [Чему научится студент]
+        
+        ### 📝 Задание:
+        [Текст задания]
+        
+        ### ✨ Пример выполнения:
+        [Пример, как нужно выполнять]
+        
+        ### ⏱️ Время на выполнение:
+        [Рекомендуемое время]
+        
+        Отвечай только на русском языке, кроме самого упражнения (оно может быть на английском).
+        """
+        return base_prompt
+    
+    def _get_fallback_exercise(self, material: str) -> str:
+        """Запасной вариант упражнения"""
+        return (
+            f"## 🎯 Упражнение\n\n"
+            f"### 📚 Материал:\n"
+            f"{material[:100]}...\n\n"
+            f"### 💡 Цель:\n"
+            f"Практика использования изученного материала\n\n"
+            f"### 📝 Задание:\n"
+            f"Составьте 5 предложений, используя слова/фразы из материала\n\n"
+            f"### ✨ Пример выполнения:\n"
+            f"1. [Ваше предложение]\n"
+            f"2. [Ваше предложение]\n\n"
+            f"### ⏱️ Время на выполнение:\n"
+            f"10 минут"
+        )
+    
+    def edit_exercise(self, original_exercise: str, edit_request: str) -> str:
+        """Редактирование существующего упражнения по запросу"""
+        logger.info(f"✏️ Редактирование упражнения: {edit_request}")
+        
         prompt = f"""
-        ROLE: Ты ассистент преподавателя английского языка
-        CONTEXT: Студенты изучают новое слово
-        TASK: Создай интерактивное, интересное упражнение для слова
+        ROLE: Ты преподаватель английского языка
+        TASK: Отредактируй упражнение согласно запросу
         
-        Слово: {word} (перевод: {translation})
+        ОРИГИНАЛЬНОЕ УПРАЖНЕНИЕ:
+        {original_exercise}
         
-        Создай упражнение в формате:
+        ЗАПРОС НА РЕДАКТИРОВАНИЕ:
+        {edit_request}
         
-        ## 📚 Слово: {word}
-        
-        ### 🇷🇺 Перевод:
-        {translation}
-        
-        ### 📖 Объяснение:
-        [Простое объяснение на русском]
-        
-        ### 💡 Примеры использования:
-        1. [Пример предложения на английском]
-        2. [Пример предложения на английском]
-        
-        ### 🎯 Упражнение:
-        [Задание для студента]
-        
-        Отвечай только на русском языке. Используй эмодзи для наглядности.
+        СОХРАНИ ФОРМАТИРОВАНИЕ:
+        - Заголовки с ##
+        - Подзаголовки с ###
+        - Используй эмодзи
         """
         
-        client = openai.OpenAI(
-            base_url=self.base_url,
-            api_key=self.api_key
-        )
+        for model in self.models:
+            try:
+                client = OpenAI(
+                    base_url=self.base_url,
+                    api_key=self.api_key,
+                    default_headers={
+                        "HTTP-Referer": "https://t.me/english_vocabulary_bot",
+                        "X-Title": "English Vocabulary Bot",
+                    },
+                    timeout=30.0
+                )
+                
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": "Ты преподаватель английского языка."},
+                        {"role": "user", "content": prompt}
+                    ],
+                    temperature=0.5,
+                    max_tokens=1500
+                )
+                
+                return response.choices[0].message.content
+                
+            except Exception as e:
+                logger.error(f"❌ Ошибка при редактировании с моделью {model}: {e}")
+                continue
         
-        response = client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": "Ты преподаватель английского языка."},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.7,
-            max_tokens=1000
-        )
+        return "❌ Не удалось отредактировать упражнение. Попробуйте еще раз."
+    
+    def _create_prompt(self, material: str, task_type: str) -> str:
+        """Создание промпта в зависимости от типа материала"""
         
-        return response.choices[0].message.content
+        base_prompt = f"""
+        ROLE: Ты опытный преподаватель английского языка
+        TASK: Создай интерактивное упражнение для студентов на основе предоставленного материала
+        
+        МАТЕРИАЛ:
+        {material}
+        
+        ТРЕБОВАНИЯ К УПРАЖНЕНИЮ:
+        1. Упражнение должно быть интересным и engaging
+        2. Используй разные форматы: вставь пропущенное слово, перефразируй, ответь на вопрос, составь предложение и т.д.
+        3. Добавь пояснения на русском языке
+        4. Используй эмодзи для наглядности
+        5. Укажи цель упражнения
+        6. Дай пример выполнения
+        
+        ФОРМАТ ОТВЕТА:
+        
+        ## 🎯 Упражнение
+        
+        ### 📚 Материал:
+        [Краткое описание материала]
+        
+        ### 💡 Цель:
+        [Чему научится студент]
+        
+        ### 📝 Задание:
+        [Текст задания]
+        
+        ### ✨ Пример выполнения:
+        [Пример, как нужно выполнять]
+        
+        ### ⏱️ Время на выполнение:
+        [Рекомендуемое время]
+        
+        Отвечай только на русском языке, кроме самого упражнения (оно может быть на английском).
+        """
+        
+        return base_prompt
+    
+    def _get_fallback_exercise(self, material: str) -> str:
+        """Запасной вариант упражнения"""
+        return (
+            f"## 🎯 Упражнение\n\n"
+            f"### 📚 Материал:\n"
+            f"{material[:100]}...\n\n"
+            f"### 💡 Цель:\n"
+            f"Практика использования изученного материала\n\n"
+            f"### 📝 Задание:\n"
+            f"Составьте 5 предложений, используя слова/фразы из материала\n\n"
+            f"### ✨ Пример выполнения:\n"
+            f"1. [Ваше предложение]\n"
+            f"2. [Ваше предложение]\n\n"
+            f"### ⏱️ Время на выполнение:\n"
+            f"10 минут"
+        )
+    
+    def edit_exercise(self, original_exercise: str, edit_request: str) -> str:
+        """Редактирование существующего упражнения по запросу"""
+        logger.info(f"✏️ Редактирование упражнения: {edit_request}")
+        
+        prompt = f"""
+        ROLE: Ты преподаватель английского языка
+        TASK: Отредактируй упражнение согласно запросу
+        
+        ОРИГИНАЛЬНОЕ УПРАЖНЕНИЕ:
+        {original_exercise}
+        
+        ЗАПРОС НА РЕДАКТИРОВАНИЕ:
+        {edit_request}
+        
+        СОХРАНИ ФОРМАТИРОВАНИЕ:
+        - Заголовки с ##
+        - Подзаголовки с ###
+        - Используй эмодзи
+        """
+        
+        for model in self.models:
+            try:
+                client = OpenAI(
+                    base_url=self.base_url,
+                    api_key=self.api_key,
+                    timeout=30.0
+                )
+                
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": "Ты преподаватель английского языка."},
+                        {"role": "user", "content": prompt}
+                    ],
+                    temperature=0.5,
+                    max_tokens=1500,
+                    timeout=30
+                )
+                
+                return response.choices[0].message.content
+                
+            except Exception as e:
+                logger.error(f"❌ Ошибка при редактировании: {e}")
+                continue
+        
+        return "❌ Не удалось отредактировать упражнение. Попробуйте еще раз."
 
 
-llm = OpenRouterLLM(config.OPENROUTER_API_KEY)
+generator = ExerciseGenerator(config.OPENROUTER_API_KEY)
 
-# временное хранилище данных - пока работаем без google sheets 
+# ==================== ХРАНИЛИЩЕ ДАННЫХ ====================
+
 class Storage:
     def __init__(self):
         self.students: Dict[int, Dict] = {}  # student_id -> student_info
-        self.words: List[Dict] = []  # список слов
-        self.pending_words: Dict[int, Dict] = {}  # временное хранение слов при добавлении
-          
-    def add_student(self, student_id: int, username: str, first_name: str):
-        """Добавление студента в хранилище"""
-        self.students[student_id] = {
-            'id': student_id,
-            'username': username,
-            'first_name': first_name,
-            'joined_date': datetime.now().strftime("%Y-%m-%d"),
-            'words_sent': 0,
-            'words_learned': 0
-        }
-        logger.info(f"Добавлен студент: {first_name} (ID: {student_id})")
+        self.pending_exercises: Dict[int, Dict] = {}  # user_id -> exercise_data
+        self.sent_tasks: List[Dict] = []  # история отправленных заданий
+        logger.info("✅ Хранилище инициализировано")
     
-    def add_word(self, word_data: Dict):
-        """Добавление слова в хранилище"""
-        word_data['id'] = len(self.words) + 1
-        word_data['added_date'] = datetime.now().strftime("%Y-%m-%d %H:%M")
-        self.words.append(word_data)
-        logger.info(f"Добавлено слово: {word_data.get('russian', '')} -> {word_data.get('english', '')}")
-        return word_data['id']
+    def add_student(self, student_id: int, username: str, first_name: str):
+        """Добавление студента"""
+        if student_id not in self.students:
+            self.students[student_id] = {
+                'id': student_id,
+                'username': username,
+                'first_name': first_name,
+                'joined_date': datetime.now().strftime("%Y-%m-%d"),
+                'tasks_completed': 0
+            }
+            logger.info(f"✅ Добавлен студент: {first_name}")
+            return True
+        return False
+    
+    def get_students_list(self) -> str:
+        """Получить список студентов для отображения"""
+        if len(self.students) <= 1:  # только админ
+            return "📭 Студентов пока нет"
+        
+        text = "📋 **Список студентов:**\n\n"
+        for student_id, student in self.students.items():
+            if student_id != config.ADMIN_ID:
+                text += f"• {student['first_name']}"
+                if student['username']:
+                    text += f" (@{student['username']})"
+                text += f"\n  ID: {student_id}\n"
+                text += f"  Заданий выполнено: {student['tasks_completed']}\n\n"
+        
+        return text
+    
+    def save_exercise(self, user_id: int, material: str, exercise: str):
+        """Сохранить сгенерированное упражнение"""
+        self.pending_exercises[user_id] = {
+            'material': material,
+            'exercise': exercise,
+            'created_at': datetime.now().isoformat(),
+            'edited': False
+        }
+        logger.info(f"✅ Упражнение сохранено для пользователя {user_id}")
+    
+    def get_exercise(self, user_id: int) -> Optional[Dict]:
+        """Получить сохраненное упражнение"""
+        return self.pending_exercises.get(user_id)
+    
+    def update_exercise(self, user_id: int, new_exercise: str):
+        """Обновить упражнение"""
+        if user_id in self.pending_exercises:
+            self.pending_exercises[user_id]['exercise'] = new_exercise
+            self.pending_exercises[user_id]['edited'] = True
+            logger.info(f"✏️ Упражнение обновлено для пользователя {user_id}")
+    
+    def clear_exercise(self, user_id: int):
+        """Очистить сохраненное упражнение"""
+        if user_id in self.pending_exercises:
+            del self.pending_exercises[user_id]
+            logger.info(f"🗑️ Упражнение удалено для пользователя {user_id}")
 
-# создаем экземпляр хранилища
+
 storage = Storage()
 
-# шаблоны вопросов для студентов
-QUESTION_TEMPLATES = [
-    "Как по-английски будет '{word}'?",
-    "Переведи на английский: '{word}'",
-    "Английский эквивалент слова '{word}'?",
-    "Как сказать '{word}' по-английски?",
-    "Перевод слова '{word}' на английский:"
-]
+# ==================== КЛАВИАТУРЫ ====================
 
-#  клавиатура для админа
-ADMIN_KEYBOARD = ReplyKeyboardMarkup([
-    ['➕ Добавить слово', '🎤 Аудио в текст'],
-    ['🖼️ OCR (текст с фото)', '🧠 Сгенерировать упражнение'],  
-    ['👥 Студенты', '📊 Статистика'],
-    ['📝 Отправить задание', '❓ Помощь']
-], resize_keyboard=True, input_field_placeholder='Выберите действие...') 
+MAIN_KEYBOARD = ReplyKeyboardMarkup([
+    ['🎤 Аудио в текст', '🖼️ OCR (текст с фото)'],
+    ['🧠 Сгенерировать упражнение', '📝 Отправить задание'],
+    ['👥 Студенты', '❓ Помощь']
+], resize_keyboard=True)
 
-# ОСНОВНЫЕ КОМАНДЫ 
+EXERCISE_ACTIONS_KEYBOARD = ReplyKeyboardMarkup([
+    ['✅ Отправить студентам', '✏️ Редактировать'],
+    ['🔄 Сгенерировать заново', '❌ Отмена']
+], resize_keyboard=True)
 
-# Эта функция должна быть в разделе с другими async def функциями
-async def generate_word_exercise(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Генерация упражнения для слова через LLM"""
-    if update.effective_user.id != config.ADMIN_ID:
-        return
-    
-    # Получаем последнее добавленное слово
-    if not storage.words:
-        await update.message.reply_text("❌ Сначала добавьте слова!", reply_markup=ADMIN_KEYBOARD)
-        return
-    
-    word_data = storage.words[-1]  # Последнее слово
-    word = word_data['english']
-    translation = word_data['russian']
-    
-    status_msg = await update.message.reply_text("🧠 Генерирую упражнение...")
-    
-    try:
-        exercise = llm.generate_exercise(word, translation)
+STUDENT_SELECTION_KEYBOARD = ReplyKeyboardMarkup([
+    ['👥 Всем студентам'],
+    ['🔙 Назад']
+], resize_keyboard=True)
+
+CONFIRM_KEYBOARD = ReplyKeyboardMarkup([
+    ['✅ Да, отправить'],
+    ['❌ Нет, отменить']
+], resize_keyboard=True)
+
+CANCEL_KEYBOARD = ReplyKeyboardMarkup([
+    ['❌ Отмена']
+], resize_keyboard=True)
+
+# ==================== ДЕКОРАТОР ДЛЯ ЛОГИРОВАНИЯ ====================
+
+def log_handler(func):
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE, *args, **kwargs):
+        handler_name = func.__name__
+        user = update.effective_user
+        user_id = user.id if user else None
+        username = user.username if user else None
         
-        await status_msg.edit_text(
-            f"✅ **Упражнение готово!**\n\n{exercise}",
-            parse_mode='Markdown',
-            reply_markup=ADMIN_KEYBOARD
-        )
+        if update.message:
+            logger.info(f"📨 [{handler_name}] Сообщение от @{username} (ID: {user_id}): {update.message.text}")
+        elif update.callback_query:
+            logger.info(f"🔘 [{handler_name}] Callback от @{username}: {update.callback_query.data}")
         
-        # Сохраняем упражнение
-        word_data['exercise'] = exercise
-        
-    except Exception as e:
-        logger.error(f"Ошибка генерации: {e}")
-        await status_msg.edit_text(
-            f"❌ Ошибка: {str(e)[:200]}",
-            reply_markup=ADMIN_KEYBOARD
-        )
+        try:
+            result = await func(update, context, *args, **kwargs)
+            return result
+        except Exception as e:
+            logger.error(f"❌ [{handler_name}] Ошибка: {str(e)}")
+            logger.error(traceback.format_exc())
+            raise
+    
+    return wrapper
 
+# ==================== ОСНОВНЫЕ КОМАНДЫ ====================
+
+@log_handler
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработчик команды /start"""
     user = update.effective_user
-    user_id = user.id
     
-    # регистрируем пользователя
-    if user_id not in storage.students:
-        storage.add_student(user_id, user.username, user.first_name)
-    
-    # рроверяем, админ ли это
-    if user_id == config.ADMIN_ID:
-        # сделаем приветули для админчика
-        welcome_text = (
-            f"👋 Добро пожаловать, {user.first_name}!\n"
-            f"Вы вошли как <b>администратор</b>.\n\n"
-            f"📊 <b>Статистика:</b>\n"
-            f"• Студентов: {len(storage.students)}\n"
-            f"• Слов в базе: {len(storage.words)}\n\n"
-            f"Используйте меню ниже для управления ботом."
-        )
+    # Регистрируем студента (если не админ)
+    if user.id != config.ADMIN_ID:
+        storage.add_student(user.id, user.username, user.first_name)
         
-        await update.message.reply_text(
-            welcome_text,
-            reply_markup=ADMIN_KEYBOARD,
-            parse_mode='HTML'
-        )
-    else:
-        # приветульчики для студентов
         welcome_text = (
             f"👋 Привет, {user.first_name}!\n\n"
-            f"Я бот для изучения английских слов! 🇬🇧\n\n"
+            f"Я бот для изучения английского языка! 🇬🇧\n\n"
             f"<b>Как это работает:</b>\n"
-            f"1. Вы получаете слова для перевода\n"
-            f"2. Отправляете свой ответ\n"
+            f"1. Преподаватель отправляет вам задания\n"
+            f"2. Вы выполняете и отправляете ответ\n"
             f"3. Преподаватель проверяет и дает обратную связь\n\n"
-            f"Готовы начать? Ждите первое задание!"
+            f"Ждите первое задание! 📚"
         )
         
+        await update.message.reply_text(welcome_text, parse_mode='HTML')
+        
+        # Уведомляем админа
+        await context.bot.send_message(
+            chat_id=config.ADMIN_ID,
+            text=f"🎓 Новый студент:\n"
+                 f"Имя: {user.first_name}\n"
+                 f"Username: @{user.username if user.username else 'нет'}"
+        )
+    
+    else:
+        # Админ
         await update.message.reply_text(
-            welcome_text,
-            parse_mode='HTML'
+            f"👋 Добро пожаловать, {user.first_name}!\n"
+            f"Вы вошли как <b>администратор</b>.\n\n"
+            f"<b>Доступные действия:</b>\n"
+            f"• 🎤 Аудио в текст - расшифровка аудио\n"
+            f"• 🖼️ OCR - распознавание текста с фото\n"
+            f"• 🧠 Сгенерировать упражнение - создание заданий\n"
+            f"• 📝 Отправить задание - отправка студентам\n"
+            f"• 👥 Студенты - список учеников",
+            parse_mode='HTML',
+            reply_markup=MAIN_KEYBOARD
         )
-        
-        # пишем админу что появился новый студентик
-        try:
-            await context.bot.send_message(
-                chat_id=config.ADMIN_ID,
-                text=f"🎓 Новый студент:\n"
-                     f"Имя: {user.first_name}\n"
-                     f"Username: @{user.username if user.username else 'нет'}\n"
-                     f"ID: {user_id}\n"
-                     f"Всего студентов: {len(storage.students)}"
-            )
-        except Exception as e:
-            logger.error(f"Не удалось уведомить админа: {e}")
 
+@log_handler
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработчик команды /help"""
     help_text = (
-        "<b>📚 Помощь по командам:</b>\n\n"
+        "<b>📚 Помощь по боту:</b>\n\n"
         
-        "<b>Для всех:</b>\n"
-        "/start - Начать работу с ботом\n"
-        "/help - Показать это сообщение\n"
-        "/progress - Моя статистика\n\n"
+        "<b>Для преподавателя:</b>\n"
+        "• 🎤 <b>Аудио в текст</b> - отправьте аудио, получите расшифровку\n"
+        "• 🖼️ <b>OCR</b> - отправьте фото с текстом, получите распознанный текст\n"
+        "• 🧠 <b>Сгенерировать упражнение</b> - отправьте материал (слова, текст), получите упражнение\n"
+        "• 📝 <b>Отправить задание</b> - отправьте готовое упражнение студентам\n"
+        "• 👥 <b>Студенты</b> - просмотр списка учеников\n\n"
         
-        "<b>Для преподавателя (админа):</b>\n"
-        "/add_word - Добавить новое слово\n"
-        "/students - Список студентов\n"
-        "/stats - Общая статистика\n"
-        "/send_word - Отправить слово студенту\n\n"
+        "<b>Для студентов:</b>\n"
+        "• Отвечайте на задания преподавателя\n"
+        "• Получайте обратную связь\n\n"
         
-        "<b>Как учить слова:</b>\n"
-        "1. Получайте слова для перевода\n"
-        "2. Отправляйте ответ боту\n"
-        "3. Преподаватель проверит ваш ответ\n"
-        "4. Получайте обратную связь\n\n"
-        
-        "💡 <i>Регулярность - ключ к успеху!</i>"
+        "💡 <i>По всем вопросам обращайтесь к преподавателю</i>"
     )
     
-    await update.message.reply_text(help_text, parse_mode='HTML')
+    await update.message.reply_text(help_text, parse_mode='HTML', reply_markup=MAIN_KEYBOARD)
 
-async def progress_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Показать прогресс студента"""
-    user_id = update.effective_user.id
-    
-    if user_id == config.ADMIN_ID:
-        await update.message.reply_text(
-            "Эта команда для студентов. "
-            "Для статистики используйте /stats",
-            reply_markup=ADMIN_KEYBOARD
-        )
-        return
-    
-    stats = storage.get_student_stats(user_id)
-    if stats:
-        student_words = storage.get_words_for_student(user_id)
-        
-        progress_text = (
-            f"📊 <b>Ваш прогресс, {stats['first_name']}:</b>\n\n"
-            f"📅 Зарегистрирован: {stats['joined_date']}\n"
-            f"📚 Всего слов: {len(student_words)}\n"
-            f"✅ Выучено: {stats['words_learned']}\n"
-            f"🎯 Активность: {'Высокая' if len(student_words) > 5 else 'Начальный уровень'}\n\n"
-            f"<i>Продолжайте в том же духе!</i> 🚀"
-        )
-        
-        await update.message.reply_text(progress_text, parse_mode='HTML')
-    else:
-        await update.message.reply_text(
-            "Вы еще не зарегистрированы. Используйте /start",
-            parse_mode='HTML'
-        )
+# ==================== ОБРАБОТКА АУДИО ====================
 
-#  ФУНКЦИИ ДЛЯ АДМИНА 
-
-async def admin_add_word(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Начать процесс добавления слова (админ)"""
+@log_handler
+async def handle_audio_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка кнопки 'Аудио в текст'"""
     if update.effective_user.id != config.ADMIN_ID:
-        await update.message.reply_text("Эта команда только для администратора!")
         return
     
     await update.message.reply_text(
-        "➕ <b>Добавление нового слова</b>\n\n"
-        "Введите слово на <b>английском</b> языке:\n"
-        "<i>Например: apple</i>",
+        "🎤 <b>Распознавание аудио</b>\n\n"
+        "Отправьте мне:\n"
+        "• 🎤 Голосовое сообщение\n"
+        "• 📁 Аудиофайл (MP3, WAV, M4A, OGG)\n\n"
+        "<i>После распознавания вы сможете сразу сгенерировать упражнение</i>",
         parse_mode='HTML',
-        reply_markup=ReplyKeyboardRemove()
+        reply_markup=CANCEL_KEYBOARD
     )
-    
-    return ADD_ENGLISH
 
-async def add_english_word(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Получить английское слово"""
-    english_word = update.message.text.strip().lower()
-    
-    # сохраняем в контексте
-    context.user_data['english_word'] = english_word
-    
-    await update.message.reply_text(
-        f"✅ Английское слово: <b>{english_word}</b>\n\n"
-        "Теперь введите перевод на <b>русский</b>:\n"
-        "<i>Например: яблоко</i>",
-        parse_mode='HTML'
-    )
-    
-    return ADD_RUSSIAN
-
-async def add_russian_translation(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Получить русский перевод"""
-    russian_word = update.message.text.strip().lower()
-    english_word = context.user_data['english_word']
-    
-    # сохраняем слово во временное хранилище
-    storage.pending_words[update.effective_user.id] = {
-        'english': english_word,
-        'russian': russian_word,
-        'added_by': config.ADMIN_ID,
-        'timestamp': datetime.now().isoformat()
-    }
-    
-    # показываем список студентов
-    if storage.students:
-        keyboard = []
-        for student_id, student in storage.students.items():
-            if student_id != config.ADMIN_ID:  # Не показываем админа в списке
-                keyboard.append([f"👤 {student['first_name']} (ID: {student_id})"])
-        
-        keyboard.append(["👥 Всем студентам"])
-        keyboard.append(["❌ Отмена"])
-        
-        reply_markup = ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
-        
-        await update.message.reply_text(
-            f"✅ Слово сохранено:\n"
-            f"<b>{english_word}</b> → <b>{russian_word}</b>\n\n"
-            "Выберите студента для отправки:",
-            parse_mode='HTML',
-            reply_markup=reply_markup
-        )
-        
-        return CHOOSE_STUDENT
-    else:
-        await update.message.reply_text(
-            f"✅ Слово добавлено в базу:\n"
-            f"<b>{english_word}</b> → <b>{russian_word}</b>\n\n"
-            "Студентов пока нет. Они увидят это слово, когда зарегистрируются.",
-            parse_mode='HTML',
-            reply_markup=ADMIN_KEYBOARD
-        )
-        
-        # сохраняем слово без привязки к студенту
-        storage.add_word({
-            'english': english_word,
-            'russian': russian_word,
-            'student_id': None,
-            'status': 'pending'
-        })
-        
-        return ConversationHandler.END
-
-async def choose_student_for_word(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Выбор студента для отправки слова"""
-    choice = update.message.text
-    
-    if choice == "❌ Отмена":
-        await update.message.reply_text(
-            "Добавление слова отменено.",
-            reply_markup=ADMIN_KEYBOARD
-        )
-        return ConversationHandler.END
-    
-    # сохраняем выбор
-    context.user_data['student_choice'] = choice
-    
-    if choice == "👥 Всем студентам":
-        student_info = "всем студентам"
-    else:
-        # извлекаем ID студента из текста
-        try:
-            student_id = int(choice.split("ID: ")[1].rstrip(")"))
-            student_info = storage.students[student_id]['first_name']
-        except (IndexError, KeyError, ValueError):
-            await update.message.reply_text(
-                "Ошибка при выборе студента. Попробуйте еще раз.",
-                reply_markup=ADMIN_KEYBOARD
-            )
-            return ConversationHandler.END
-    
-    # подтверждение
-    english_word = context.user_data['english_word']
-    russian_word = storage.pending_words[update.effective_user.id]['russian']
-    
-    keyboard = [["✅ Да, отправить"], ["❌ Нет, отменить"]]
-    reply_markup = ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
-    
-    await update.message.reply_text(
-        f"📨 <b>Подтверждение отправки</b>\n\n"
-        f"Слово: <b>{english_word}</b> → <b>{russian_word}</b>\n"
-        f"Получатель: {student_info}\n\n"
-        f"Отправить задание?",
-        parse_mode='HTML',
-        reply_markup=reply_markup
-    )
-    
-    return CONFIRM_WORD
-
-async def confirm_word_sending(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Подтверждение и отправка слова"""
-    choice = update.message.text
-    user_id = update.effective_user.id
-    
-    if "отменить" in choice.lower():
-        await update.message.reply_text(
-            "Отправка отменена.",
-            reply_markup=ADMIN_KEYBOARD
-        )
-        return ConversationHandler.END
-    
-    # Получаем данные слова
-    word_data = storage.pending_words.get(user_id)
-    if not word_data:
-        await update.message.reply_text(
-            "Ошибка: данные слова не найдены.",
-            reply_markup=ADMIN_KEYBOARD
-        )
-        return ConversationHandler.END
-    
-    english_word = word_data['english']
-    russian_word = word_data['russian']
-    student_choice = context.user_data.get('student_choice', '')
-    
-    # определяем ID студента
-    if student_choice == "👥 Всем студентам":
-        student_ids = [sid for sid in storage.students.keys() if sid != config.ADMIN_ID]
-        student_info = "всем студентам"
-    else:
-        try:
-            student_id = int(student_choice.split("ID: ")[1].rstrip(")"))
-            student_ids = [student_id]
-            student_info = storage.students[student_id]['first_name']
-        except:
-            await update.message.reply_text(
-                "Ошибка при определении студента.",
-                reply_markup=ADMIN_KEYBOARD
-            )
-            return ConversationHandler.END
-    
-    # отправляем слово студентам
-    sent_count = 0
-    template = random.choice(QUESTION_TEMPLATES)
-    question = template.format(word=russian_word)
-    
-    for student_id in student_ids:
-        try:
-            await context.bot.send_message(
-                chat_id=student_id,
-                text=f"📚 <b>Новое слово для изучения!</b>\n\n{question}\n\n"
-                     f"<i>Отправьте перевод в ответном сообщении</i>",
-                parse_mode='HTML'
-            )
-            sent_count += 1
-            
-            # сохраняем слово в базу
-            storage.add_word({
-                'english': english_word,
-                'russian': russian_word,
-                'student_id': student_id,
-                'status': 'sent',
-                'sent_date': datetime.now().strftime("%Y-%m-%d %H:%M")
-            })
-            
-            # обновляем статистику студента
-            if student_id in storage.students:
-                storage.students[student_id]['words_sent'] += 1
-            
-        except Exception as e:
-            logger.error(f"Не удалось отправить слово студенту {student_id}: {e}")
-    
-    # удаляем временные данные
-    if user_id in storage.pending_words:
-        del storage.pending_words[user_id]
-    
-    # отчет админу
-    await update.message.reply_text(
-        f"✅ <b>Задание отправлено!</b>\n\n"
-        f"Слово: <b>{english_word}</b> → <b>{russian_word}</b>\n"
-        f"Получатель: {student_info}\n"
-        f"Отправлено: {sent_count} студентам\n\n"
-        f"Студенты получили вопрос: <i>\"{question}\"</i>",
-        parse_mode='HTML',
-        reply_markup=ADMIN_KEYBOARD
-    )
-    
-    return ConversationHandler.END
-
-async def admin_students(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Показать список студентов (админ)"""
-    if update.effective_user.id != config.ADMIN_ID:
-        await update.message.reply_text("Эта команда только для администратора!")
-        return
-    
-    if not storage.students:
-        await update.message.reply_text(
-            "📭 Студентов пока нет.\n"
-            "Как только кто-то нажмет /start, он появится здесь."
-        )
-        return
-    
-    students_text = "📋 <b>Список студентов:</b>\n\n"
-    
-    for i, (student_id, student) in enumerate(storage.students.items(), 1):
-        if student_id == config.ADMIN_ID:
-            continue  # пропускаем админа
-        
-        student_words = storage.get_words_for_student(student_id)
-        
-        students_text += (
-            f"{i}. <b>{student['first_name']}</b>\n"
-            f"   ID: {student_id}\n"
-            f"   Дата регистрации: {student['joined_date']}\n"
-            f"   Слов отправлено: {len(student_words)}\n"
-            f"   Выучено: {student.get('words_learned', 0)}\n\n"
-        )
-    
-    students_text += f"Всего студентов: {len(storage.students) - 1}"
-    
-    await update.message.reply_text(students_text, parse_mode='HTML')
-
-async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Показать статистику (админ)"""
-    if update.effective_user.id != config.ADMIN_ID:
-        await update.message.reply_text("Эта команда только для администратора!")
-        return
-    
-    stats_text = (
-        "📊 <b>Статистика бота:</b>\n\n"
-        f"👥 <b>Студенты:</b> {len(storage.students) - 1}\n"
-        f"📚 <b>Слов в базе:</b> {len(storage.words)}\n"
-        f"📅 <b>Дата запуска:</b> {datetime.now().strftime('%d.%m.%Y')}\n\n"
-    )
-    
-    # статистика по активным студентам
-    active_students = 0
-    for student_id, student in storage.students.items():
-        if student_id != config.ADMIN_ID and student.get('words_sent', 0) > 0:
-            active_students += 1
-    
-    stats_text += f"🎯 <b>Активных студентов:</b> {active_students}\n"
-    
-    if storage.words:
-        last_word = storage.words[-1]
-        stats_text += (
-            f"\n<b>Последнее добавленное слово:</b>\n"
-            f"{last_word['english']} → {last_word['russian']}\n"
-            f"Дата: {last_word.get('added_date', 'неизвестно')}"
-        )
-    
-    await update.message.reply_text(stats_text, parse_mode='HTML')
-
-# ОБРАБОТКА ОТВЕТОВ СТУДЕНТОВ
-
-async def handle_student_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка ответов от студентов"""
-    user = update.effective_user
-    user_id = user.id
-    answer = update.message.text.strip()
-    
-    # игнорируем сообщения от админа (кроме команд)
-    if user_id == config.ADMIN_ID:
-        return
-    
-    # уведомляем админа
-    try:
-        await context.bot.send_message(
-            chat_id=config.ADMIN_ID,
-            text=f"📨 <b>Новый ответ от студента:</b>\n\n"
-                 f"👤 <b>Студент:</b> {user.first_name}\n"
-                 f"🆔 <b>ID:</b> {user_id}\n"
-                 f"💬 <b>Ответ:</b> {answer}\n\n"
-                 f"<i>Для ответа студенту перешлите это сообщение и добавьте свой комментарий</i>",
-            parse_mode='HTML'
-        )
-    except Exception as e:
-        logger.error(f"Не удалось уведомить админа: {e}")
-    
-    # подтверждаем получение ответа студенту
-    await update.message.reply_text(
-        "✅ <b>Ваш ответ получен!</b>\n\n"
-        "Преподаватель проверит его и даст обратную связь.\n"
-        "Ожидайте, пожалуйста! ⏳",
-        parse_mode='HTML'
-    )
-    
-    # обновляем статистику
-    if user_id in storage.students:
-        storage.students[user_id]['last_activity'] = datetime.now().strftime("%Y-%m-%d %H:%M")
-
-#  ОТМЕНА ДИАЛОГА 
-
-async def cancel_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Отмена текущего диалога"""
-    user_id = update.effective_user.id
-    
-    # очищаем временные данные
-    if user_id in storage.pending_words:
-        del storage.pending_words[user_id]
-    
-    if user_id == config.ADMIN_ID:
-        reply_markup = ADMIN_KEYBOARD
-    else:
-        reply_markup = None
-    
-    await update.message.reply_text(
-        "Действие отменено.",
-        reply_markup=reply_markup
-    )
-    
-    return ConversationHandler.END
-
-# ОБРАБОТКА СООБЩЕНИЙ ОТ АДМИНА К СТУДЕНТАМ
-
-async def handle_admin_to_student(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка пересланных сообщений от админа к студенту"""
+@log_handler
+async def handle_audio_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка аудио файлов"""
     if update.effective_user.id != config.ADMIN_ID:
         return
     
-    if update.message.forward_from:
-        # сообщение переслано от студента
-        student_id = update.message.forward_from.id
-        
-        if update.message.text and update.message.text.startswith('/'):
-            return  # игнорируем команды
-        
-        # отправляем ответ студенту
-        try:
-            await context.bot.send_message(
-                chat_id=student_id,
-                text=f"📝 <b>Ответ от преподавателя:</b>\n\n{update.message.text}",
-                parse_mode='HTML'
-            )
-            
-            # обновляем статистику
-            if student_id in storage.students:
-                storage.students[student_id]['words_learned'] = \
-                    storage.students[student_id].get('words_learned', 0) + 1
-            
-            await update.message.reply_text(
-                f"✅ Ответ отправлен студенту (ID: {student_id})",
-                reply_markup=ADMIN_KEYBOARD
-            )
-        except Exception as e:
-            logger.error(f"Не удалось отправить ответ студенту: {e}")
-            await update.message.reply_text(
-                "❌ Не удалось отправить ответ студенту. "
-                "Возможно, он заблокировал бота.",
-                reply_markup=ADMIN_KEYBOARD
-            )
-
-async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка аудио сообщений и кнопки аудио"""
-    
-    if update.effective_user.id != config.ADMIN_ID:
-        return
-    
-    # Обработка кнопки меню
-    if update.message.text and "🎤 Аудио в текст" in update.message.text:
+    if not WHISPER_AVAILABLE:
         await update.message.reply_text(
-            "🎤 <b>Распознавание английского аудио</b>\n\n"
-            "Отправьте мне:\n"
-            "• 🎤 Голосовое сообщение (работает!)\n"
-            "• 📁 Аудиофайл (MP3, WAV, M4A, OGG, FLAC)\n\n"
-            "<i>Поддерживаемые форматы: MP3, WAV, OGG, M4A, FLAC, AAC</i>\n"
-            "<i>Максимальная длина: 5 минут</i>\n"
-            "<i>Язык: только английский</i>",
-            parse_mode='HTML'
+            "❌ Whisper не установлен. Установите: pip install openai-whisper",
+            reply_markup=MAIN_KEYBOARD
         )
         return
     
-    status_msg = None
+    status_msg = await update.message.reply_text("🎧 Обрабатываю аудио...")
     
     try:
-        import os
-        import whisper
-        
-        # 1. Определяем тип сообщения
+        # Получаем файл
         if update.message.voice:
-            # Голосовое сообщение
             audio_file = await update.message.voice.get_file()
-            file_type = "голосовое сообщение"
             file_path = "voice.ogg"
-            status_msg = await update.message.reply_text("🎧 Обрабатываю голосовое сообщение...")
-            
         elif update.message.audio:
-            # Аудиофайл
             audio_file = await update.message.audio.get_file()
-            file_type = "аудиофайл"
-            
-            # Получаем имя файла безопасно
-            if hasattr(update.message.audio, 'file_name') and update.message.audio.file_name:
-                file_name = update.message.audio.file_name
-                # Простое получение расширения
-                if '.' in file_name:
-                    ext = '.' + file_name.rsplit('.', 1)[-1].lower()
-                else:
-                    ext = '.mp3'
-                file_path = f"audio{ext}"
-            else:
-                file_path = "audio.mp3"
-                
-            status_msg = await update.message.reply_text(f"🎧 Обрабатываю аудиофайл...")
-            
+            file_path = "audio.mp3"
         else:
-            # Не аудио
             return
         
-        # 2. Скачиваем файл
+        # Скачиваем
         await audio_file.download_to_drive(file_path)
         
-        # 3. Проверяем файл
-        if not os.path.exists(file_path):
-            if status_msg:
-                await status_msg.edit_text("❌ Не удалось скачать файл")
-            return
-            
-        file_size = os.path.getsize(file_path)
-        if file_size == 0:
-            os.unlink(file_path)
-            if status_msg:
-                await status_msg.edit_text("❌ Файл пустой")
-            return
-        
-        # 4. Распознаем (простая версия, без конвертации)
-        if status_msg:
-            await status_msg.edit_text("🎧 Распознаю текст...")
+        # Распознаем
+        await status_msg.edit_text("🔍 Распознаю текст...")
         
         model = whisper.load_model("tiny")
         result = model.transcribe(file_path, language='en')
         text = result["text"].strip()
         
-        # 5. Отправляем результат
+        # Удаляем файл
+        os.unlink(file_path)
+        
         if text:
-            duration = result.get('duration', 0)
-            word_count = len(text.split())
+            # Сохраняем в контекст
+            context.user_data['last_material'] = text
+            context.user_data['material_type'] = 'audio'
             
             response = (
-                f"✅ **{file_type} распознано успешно!**\n\n"
+                f"✅ **Аудио распознано!**\n\n"
                 f"📝 **Текст:**\n{text}\n\n"
-                f"📊 **Статистика:**\n"
-                f"• Тип: {file_type}\n"
-                f"• Длительность: {duration:.1f} сек\n"
-                f"• Слов: {word_count}\n"
-                f"• Символов: {len(text)}\n"
-                f"• Язык: английский"
+                f"Хотите сгенерировать упражнение на основе этого текста?"
             )
             
-            if status_msg:
-                await status_msg.edit_text(response, parse_mode='HTML')
+            # Удаляем предыдущее сообщение
+            await status_msg.delete()
+            
+            # Создаем клавиатуру с кнопкой генерации
+            generate_keyboard = ReplyKeyboardMarkup([
+                ['🧠 Сгенерировать упражнение'],
+                ['❌ Отмена']
+            ], resize_keyboard=True)
+            
+            # Отправляем новое сообщение
+            await update.message.reply_text(
+                response, 
+                parse_mode='Markdown',
+                reply_markup=generate_keyboard
+            )
         else:
-            if status_msg:
-                await status_msg.edit_text("❌ Не удалось распознать текст")
-        
-        # 6. Удаляем файл
-        if os.path.exists(file_path):
-            os.unlink(file_path)
+            await status_msg.edit_text("❌ Не удалось распознать текст")
             
     except Exception as e:
-        import logging
-        logger = logging.getLogger(__name__)
         logger.error(f"Ошибка обработки аудио: {e}")
-        
-        if status_msg:
-            # Простое сообщение об ошибке
-            error_msg = f"❌ Ошибка: {str(e)[:150]}"
-            
-            # Полезные подсказки
-            if "unsupported audio format" in str(e).lower():
-                error_msg += "\n\n⚠️  Попробуйте конвертировать файл в MP3 или WAV"
-            elif "no module named 'whisper'" in str(e).lower():
-                error_msg = "❌ Whisper не установлен: pip install openai-whisper"
-            
-            await status_msg.edit_text(error_msg)
+        await status_msg.edit_text(f"❌ Ошибка: {str(e)[:150]}")
 
-async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка нажатий на кнопки"""
-    query = update.callback_query
-    await query.answer()
-    
-    user_id = update.effective_user.id
-    if user_id != config.ADMIN_ID:
-        await query.edit_message_text("Эта функция только для администратора!")
-        return
-    
-    if query.data == "copy_text":
-        text = context.user_data.get('last_transcription', '')
-        if text:
-            await query.edit_message_text(
-                f"📋 **Текст для копирования:**\n\n"
-                f"```\n{text}\n```\n\n"
-                f"Выделите и скопируйте текст выше",
-                parse_mode='Markdown'
-            )
-    
-    elif query.data == "send_to_student":
-        text = context.user_data.get('last_transcription', '')
-        if not text:
-            await query.edit_message_text("❌ Нет текста для отправки")
-            return
-        
-        # Здесь можно добавить логику отправки студентам
-        await query.edit_message_text("📤 Функция отправки студенту в разработке...")
+# ==================== ОБРАБОТКА OCR ====================
 
-# ==================== OCR ФУНКЦИИ ====================
-
+@log_handler
 async def handle_ocr_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка команды OCR из меню"""
+    """Обработка кнопки OCR"""
     if update.effective_user.id != config.ADMIN_ID:
         return
     
     await update.message.reply_text(
-        "🖼️ **Распознавание текста с изображений**\n\n"
-        "Отправьте мне:\n"
-        "• 📷 Фотографию с текстом\n"
-        "• 🖼️ Изображение (JPG, PNG, BMP, TIFF)\n\n"
-        "<b>Поддерживаемые форматы:</b> JPG, PNG, BMP, TIFF\n"
-        "<b>Рекомендации:</b>\n"
+        "🖼️ <b>Распознавание текста с фото</b>\n\n"
+        "Отправьте изображение с текстом.\n\n"
+        "<i>Рекомендации:</i>\n"
         "• Хорошее освещение\n"
-        "• Четкий шрифт\n"
-        "• Английский текст\n"
-        "• Прямой угол съемки\n\n"
-        "<i>Отправьте изображение прямо сейчас...</i>",
-        parse_mode='HTML'
+        "• Четкий текст\n"
+        "• Английский язык\n\n"
+        "<i>После распознавания вы сможете сгенерировать упражнение</i>",
+        parse_mode='HTML',
+        reply_markup=CANCEL_KEYBOARD
     )
 
+@log_handler
 async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка изображений с текстом для распознавания"""
-    
+    """Обработка изображений для OCR"""
     if update.effective_user.id != config.ADMIN_ID:
         return
     
-    status_msg = await update.message.reply_text("🖼️ Начинаю обработку изображения...")
+    status_msg = await update.message.reply_text("🖼️ Обрабатываю изображение...")
     
     try:
-        # Получаем файл изображения
-        if update.message.photo:
-            # Для фото берем самое большое изображение
-            photo_file = await update.message.photo[-1].get_file()
-            file_extension = ".jpg"
-        else:
-            await status_msg.edit_text("❌ Пожалуйста, отправьте изображение")
-            return
-        
-        # Скачиваем изображение
+        # Получаем фото
+        photo_file = await update.message.photo[-1].get_file()
         image_bytes = await photo_file.download_as_bytearray()
         
-        # Преобразуем в объект изображения
+        # Распознаем
         image = Image.open(io.BytesIO(image_bytes))
-        
-        # Распознаем текст
         await status_msg.edit_text("🔍 Распознаю текст...")
         
-        # Используем Tesseract с английским языком
         text = pytesseract.image_to_string(image, lang='eng')
-        
-        # Очищаем текст
         text = text.strip()
         
-        if not text:
-            await status_msg.edit_text("❌ Не удалось распознать текст на изображении")
-            return
-        
-        # Сохраняем текст в контексте
-        context.user_data['last_ocr_text'] = text
-        
-        # Формируем ответ
-        response = (
-            f"✅ **Текст успешно распознан!**\n\n"
-            f"📝 **Текст:**\n"
-            f"```\n{text}\n```\n\n"
-            f"📊 **Статистика:**\n"
-            f"• Символов: {len(text)}\n"
-            f"• Строк: {len(text.splitlines())}\n"
-            f"• Язык: английский"
-        )
-        
-        await status_msg.edit_text(response, parse_mode='Markdown')
-        
-    except Exception as e:
-        logger.error(f"Ошибка обработки изображения: {e}")
-        await status_msg.edit_text(f"❌ Ошибка: {str(e)[:200]}")
-
-async def handle_ocr_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка кнопок после распознавания OCR"""
-    if update.effective_user.id != config.ADMIN_ID:
-        return
-    
-    choice = update.message.text
-    
-    if choice == "📋 Скопировать текст":
-        text = context.user_data.get('last_ocr_text', '')
         if text:
+            # Сохраняем в контекст
+            context.user_data['last_material'] = text
+            context.user_data['material_type'] = 'ocr'
+            
+            response = (
+                f"✅ **Текст распознан!**\n\n"
+                f"📝 **Текст:**\n{text}\n\n"
+                f"Хотите сгенерировать упражнение на основе этого текста?"
+            )
+            
+            # Удаляем предыдущее сообщение
+            await status_msg.delete()
+            
+            # Создаем клавиатуру с кнопкой генерации
+            generate_keyboard = ReplyKeyboardMarkup([
+                ['🧠 Сгенерировать упражнение'],
+                ['❌ Отмена']
+            ], resize_keyboard=True)
+            
+            # Отправляем новое сообщение
             await update.message.reply_text(
-                f"📋 **Текст для копирования:**\n\n"
-                f"```\n{text}\n```\n\n"
-                f"Выделите и скопируйте текст выше",
+                response, 
                 parse_mode='Markdown',
-                reply_markup=ADMIN_KEYBOARD
+                reply_markup=generate_keyboard
             )
         else:
-            await update.message.reply_text("❌ Нет текста для копирования", reply_markup=ADMIN_KEYBOARD)
+            await status_msg.edit_text("❌ Не удалось распознать текст")
+            
+    except Exception as e:
+        logger.error(f"Ошибка OCR: {e}")
+        await status_msg.edit_text(f"❌ Ошибка: {str(e)[:150]}")
 
-async def quick_send_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Быстрая отправка текста студентам"""
+# ==================== ГЕНЕРАЦИЯ УПРАЖНЕНИЙ ====================
+
+@log_handler
+async def generate_exercise_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Начало процесса генерации упражнения"""
     if update.effective_user.id != config.ADMIN_ID:
         return
     
+    # Проверяем, есть ли сохраненный материал
+    last_material = context.user_data.get('last_material')
+    
+    if last_material:
+        # Спрашиваем, использовать ли последний материал
+        keyboard = ReplyKeyboardMarkup([
+            ['✅ Да, использовать этот'],
+            ['✏️ Ввести новый материал'],
+            ['❌ Отмена']
+        ], resize_keyboard=True)
+        
+        await update.message.reply_text(
+            f"🧠 <b>Генерация упражнения</b>\n\n"
+            f"У вас есть последний материал:\n"
+            f"<i>{last_material[:100]}...</i>\n\n"
+            f"Хотите использовать его?",
+            parse_mode='HTML',
+            reply_markup=keyboard
+        )
+        return WAITING_FOR_MATERIAL
+    else:
+        # Запрашиваем материал
+        await update.message.reply_text(
+            "🧠 <b>Генерация упражнения</b>\n\n"
+            "Отправьте материал для упражнения:\n"
+            "• Слово или список слов\n"
+            "• Текст\n"
+            "• Расшифровка аудио\n"
+            "• Любой другой учебный материал",
+            parse_mode='HTML',
+            reply_markup=CANCEL_KEYBOARD
+        )
+        return WAITING_FOR_MATERIAL
+
+@log_handler
+async def handle_material_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка ввода материала для упражнения"""
+    text = update.message.text
+    
+    if text == "❌ Отмена":
+        await update.message.reply_text("❌ Отменено", reply_markup=MAIN_KEYBOARD)
+        return ConversationHandler.END
+    
+    if text == "✅ Да, использовать этот":
+        # Используем сохраненный материал
+        material = context.user_data.get('last_material')
+        if not material:
+            await update.message.reply_text("❌ Материал не найден", reply_markup=MAIN_KEYBOARD)
+            return ConversationHandler.END
+    elif text == "✏️ Ввести новый материал":
+        await update.message.reply_text(
+            "Отправьте новый материал:",
+            reply_markup=CANCEL_KEYBOARD
+        )
+        return WAITING_FOR_MATERIAL
+    else:
+        # Это новый материал
+        material = text
+        context.user_data['last_material'] = material
+    
+    # Генерируем упражнение
+    status_msg = await update.message.reply_text("🧠 Генерирую упражнение... (до 30 секунд)")
+    
+    try:
+        # Запускаем генерацию
+        loop = asyncio.get_event_loop()
+        exercise = await loop.run_in_executor(None, generator.generate_exercise, material, "general")
+        
+        # Сохраняем
+        storage.save_exercise(update.effective_user.id, material, exercise)
+        
+        # Удаляем сообщение "Генерирую упражнение..."
+        await status_msg.delete()
+        
+        # Отправляем новое сообщение с результатом - НО БЕЗ ПАРСИНГА!
+        await update.message.reply_text(
+            f"✅ **Упражнение готово!**\n\n{exercise}\n\n"
+            f"Что делаем дальше?",
+            parse_mode=None,  # <--- ИЗМЕНИТЬ: было 'Markdown', стало None
+            reply_markup=EXERCISE_ACTIONS_KEYBOARD
+        )
+        
+        return CONFIRM_EXERCISE
+    
+    except Exception as e:
+        logger.error(f"Ошибка генерации: {e}")
+        # Здесь status_msg ЕЩЕ СУЩЕСТВУЕТ, поэтому edit_text работает
+        await status_msg.edit_text(
+            f"❌ Ошибка: {str(e)[:200]}",
+            reply_markup=None 
+        )
+        return ConversationHandler.END
+
+@log_handler
+async def handle_exercise_actions(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка действий с упражнением"""
+    text = update.message.text
+    user_id = update.effective_user.id
+    
+    exercise_data = storage.get_exercise(user_id)
+    if not exercise_data:
+        await update.message.reply_text("❌ Упражнение не найдено", reply_markup=MAIN_KEYBOARD)
+        return ConversationHandler.END
+    
+    if text == "✅ Отправить студентам":
+        # Показываем список студентов
+        students_text = storage.get_students_list()
+        
+        # Создаем клавиатуру со студентами
+        keyboard = []
+        for student_id, student in storage.students.items():
+            if student_id != config.ADMIN_ID:
+                keyboard.append([f"👤 {student['first_name']} (ID: {student_id})"])
+        
+        keyboard.append(["👥 Всем студентам"])
+        keyboard.append(["🔙 Назад"])
+        
+        reply_markup = ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+        
+        await update.message.reply_text(
+            f"📤 **Выберите получателей:**\n\n{students_text}",
+            parse_mode='Markdown',
+            reply_markup=reply_markup
+        )
+        
+        return CHOOSE_STUDENTS_FOR_EXERCISE
+        
+    elif text == "✏️ Редактировать":
+        await update.message.reply_text(
+            "✏️ Напишите, что нужно изменить в упражнении:",
+            reply_markup=CANCEL_KEYBOARD
+        )
+        return EDIT_EXERCISE
+        
+    elif text == "🔄 Сгенерировать заново":
+        # Генерируем заново с тем же материалом
+        status_msg = await update.message.reply_text("🧠 Генерирую заново...")
+        
+        try:
+            loop = asyncio.get_event_loop()
+            new_exercise = await loop.run_in_executor(
+                None, 
+                generator.generate_exercise, 
+                exercise_data['material'], 
+                "general"
+            )
+            
+            storage.update_exercise(user_id, new_exercise)
+            
+            await status_msg.edit_text(
+                f"✅ **Новое упражнение:**\n\n{new_exercise}\n\n"
+                f"Что делаем дальше?",
+                parse_mode='Markdown',
+                reply_markup=EXERCISE_ACTIONS_KEYBOARD
+            )
+            return CONFIRM_EXERCISE
+            
+        except Exception as e:
+            await status_msg.edit_text(f"❌ Ошибка: {e}")
+            return CONFIRM_EXERCISE
+            
+    elif text == "❌ Отмена":
+        storage.clear_exercise(user_id)
+        await update.message.reply_text("❌ Отменено", reply_markup=MAIN_KEYBOARD)
+        return ConversationHandler.END
+    
+    return CONFIRM_EXERCISE
+
+@log_handler
+async def handle_edit_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка запроса на редактирование"""
+    text = update.message.text
+    user_id = update.effective_user.id
+    
+    if text == "❌ Отмена":
+        await update.message.reply_text("❌ Отменено", reply_markup=MAIN_KEYBOARD)
+        return ConversationHandler.END
+    
+    exercise_data = storage.get_exercise(user_id)
+    if not exercise_data:
+        await update.message.reply_text("❌ Упражнение не найдено", reply_markup=MAIN_KEYBOARD)
+        return ConversationHandler.END
+    
+    status_msg = await update.message.reply_text("✏️ Редактирую...")
+    
+    try:
+        loop = asyncio.get_event_loop()
+        edited_exercise = await loop.run_in_executor(
+            None,
+            generator.edit_exercise,
+            exercise_data['exercise'],
+            text
+        )
+        
+        storage.update_exercise(user_id, edited_exercise)
+        
+        await status_msg.edit_text(
+            f"✅ **Отредактированное упражнение:**\n\n{edited_exercise}\n\n"
+            f"Что делаем дальше?",
+            parse_mode='Markdown',
+            reply_markup=EXERCISE_ACTIONS_KEYBOARD
+        )
+        
+        return CONFIRM_EXERCISE
+        
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Ошибка: {e}")
+        return CONFIRM_EXERCISE
+
+@log_handler
+async def choose_students_for_exercise(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Выбор студентов для отправки упражнения"""
+    text = update.message.text
+    
+    if text == "🔙 Назад":
+        exercise_data = storage.get_exercise(update.effective_user.id)
+        if exercise_data:
+            await update.message.reply_text(
+                f"✅ **Упражнение:**\n\n{exercise_data['exercise']}\n\n"
+                f"Что делаем дальше?",
+                parse_mode='Markdown',
+                reply_markup=EXERCISE_ACTIONS_KEYBOARD
+            )
+            return CONFIRM_EXERCISE
+    
+    if text == "👥 Всем студентам":
+        context.user_data['selected_students'] = 'all'
+    else:
+        # Извлекаем ID студента
+        try:
+            student_id = int(text.split("ID: ")[1].rstrip(")"))
+            context.user_data['selected_students'] = [student_id]
+        except:
+            await update.message.reply_text("❌ Ошибка выбора")
+            return CHOOSE_STUDENTS_FOR_EXERCISE
+    
+    # Запрашиваем подтверждение
+    exercise_data = storage.get_exercise(update.effective_user.id)
+    
     await update.message.reply_text(
-        "🎯 **Быстрая отправка текста**\n\n"
-        "Отправьте мне текст, который нужно разослать студентам",
+        f"📤 **Подтверждение отправки**\n\n"
+        f"Упражнение будет отправлено выбранным студентам.\n\n"
+        f"Отправить?",
+        parse_mode='Markdown',
+        reply_markup=CONFIRM_KEYBOARD
+    )
+    
+    return CONFIRM_TASK
+
+# ==================== ОТПРАВКА ЗАДАНИЙ ====================
+
+@log_handler
+async def send_task_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Начало процесса отправки задания"""
+    if update.effective_user.id != config.ADMIN_ID:
+        return
+    
+    exercise_data = storage.get_exercise(update.effective_user.id)
+    
+    if not exercise_data:
+        await update.message.reply_text(
+            "❌ Сначала сгенерируйте упражнение!",
+            reply_markup=MAIN_KEYBOARD
+        )
+        return ConversationHandler.END
+    
+    # Показываем список студентов
+    students_text = storage.get_students_list()
+    
+    keyboard = []
+    for student_id, student in storage.students.items():
+        if student_id != config.ADMIN_ID:
+            keyboard.append([f"👤 {student['first_name']} (ID: {student_id})"])
+    
+    keyboard.append(["👥 Всем студентам"])
+    keyboard.append(["🔙 Назад"])
+    
+    reply_markup = ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+    
+    await update.message.reply_text(
+        f"📤 **Выберите получателей:**\n\n{students_text}",
+        parse_mode='Markdown',
+        reply_markup=reply_markup
+    )
+    
+    return CHOOSE_STUDENTS_FOR_TASK
+
+@log_handler
+async def choose_students_for_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Выбор студентов для отправки"""
+    text = update.message.text
+    
+    if text == "🔙 Назад":
+        await update.message.reply_text("❌ Отменено", reply_markup=MAIN_KEYBOARD)
+        return ConversationHandler.END
+    
+    if text == "👥 Всем студентам":
+        context.user_data['task_recipients'] = 'all'
+    else:
+        try:
+            student_id = int(text.split("ID: ")[1].rstrip(")"))
+            context.user_data['task_recipients'] = [student_id]
+        except:
+            await update.message.reply_text("❌ Ошибка выбора")
+            return CHOOSE_STUDENTS_FOR_TASK
+    
+    # Запрашиваем подтверждение
+    exercise_data = storage.get_exercise(update.effective_user.id)
+    
+    await update.message.reply_text(
+        f"📤 **Подтверждение отправки**\n\n"
+        f"Вы действительно хотите отправить это задание?\n\n"
+        f"{exercise_data['exercise'][:200]}...\n\n"
+        f"Отправить?",
+        parse_mode='Markdown',
+        reply_markup=CONFIRM_KEYBOARD
+    )
+    
+    return CONFIRM_TASK
+
+@log_handler
+async def confirm_task_sending(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Подтверждение отправки задания"""
+    text = update.message.text
+    
+    if text == "❌ Нет, отменить":
+        await update.message.reply_text("❌ Отправка отменена", reply_markup=MAIN_KEYBOARD)
+        return ConversationHandler.END
+    
+    if text == "✅ Да, отправить":
+        user_id = update.effective_user.id
+        exercise_data = storage.get_exercise(user_id)
+        recipients = context.user_data.get('task_recipients')
+        
+        if not exercise_data or not recipients:
+            await update.message.reply_text("❌ Ошибка", reply_markup=MAIN_KEYBOARD)
+            return ConversationHandler.END
+        
+        sent_count = 0
+        
+        if recipients == 'all':
+            student_ids = [sid for sid in storage.students.keys() if sid != config.ADMIN_ID]
+        else:
+            student_ids = recipients
+        
+        for student_id in student_ids:
+            try:
+                await context.bot.send_message(
+                    chat_id=student_id,
+                    text=f"📚 **Новое задание!**\n\n{exercise_data['exercise']}\n\n"
+                         f"<i>Отправьте ваш ответ</i>",
+                    parse_mode='Markdown'
+                )
+                sent_count += 1
+                
+                # Обновляем статистику
+                if student_id in storage.students:
+                    storage.students[student_id]['tasks_completed'] += 1
+                    
+            except Exception as e:
+                logger.error(f"Не удалось отправить студенту {student_id}: {e}")
+        
+        await update.message.reply_text(
+            f"✅ **Задание отправлено!**\n\n"
+            f"Получателей: {sent_count}",
+            parse_mode='Markdown',
+            reply_markup=MAIN_KEYBOARD
+        )
+        
+        # Очищаем данные
+        storage.clear_exercise(user_id)
+        context.user_data.pop('task_recipients', None)
+        
+        return ConversationHandler.END
+    
+    return CONFIRM_TASK
+
+# ==================== СТУДЕНТЫ И СТАТИСТИКА ====================
+
+@log_handler
+async def students_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показать список студентов"""
+    if update.effective_user.id != config.ADMIN_ID:
+        return
+    
+    students_text = storage.get_students_list()
+    
+    await update.message.reply_text(
+        students_text,
+        parse_mode='Markdown',
+        reply_markup=MAIN_KEYBOARD
+    )
+
+# ==================== ОБРАБОТКА ОТВЕТОВ СТУДЕНТОВ ====================
+
+@log_handler
+async def handle_student_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка ответов от студентов"""
+    user = update.effective_user
+    
+    # Игнорируем админа
+    if user.id == config.ADMIN_ID:
+        return
+    
+    answer = update.message.text
+    
+    # Пересылаем ответ админу
+    await context.bot.send_message(
+        chat_id=config.ADMIN_ID,
+        text=f"📨 **Ответ от студента**\n\n"
+             f"👤 **Студент:** {user.first_name}\n"
+             f"🆔 ID: {user.id}\n\n"
+             f"💬 **Ответ:**\n{answer}\n\n"
+             f"<i>Чтобы ответить, перешлите это сообщение и напишите свой ответ</i>",
+        parse_mode='Markdown'
+    )
+    
+    # Подтверждаем студенту
+    await update.message.reply_text(
+        "✅ Ваш ответ получен!\n\n"
+        "Преподаватель скоро проверит и ответит.",
         reply_markup=ReplyKeyboardRemove()
     )
 
-# ОСНОВНАЯ ФУНКЦИЯ 
+# ==================== ОТВЕТЫ АДМИНА СТУДЕНТАМ ====================
+
+@log_handler
+async def handle_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка ответов админа студентам через пересылку"""
+    if update.effective_user.id != config.ADMIN_ID:
+        return
+    
+    if not update.message.forward_from:
+        return
+    
+    student_id = update.message.forward_from.id
+    admin_reply = update.message.text
+    
+    # Отправляем ответ студенту
+    await context.bot.send_message(
+        chat_id=student_id,
+        text=f"📝 **Ответ от преподавателя:**\n\n{admin_reply}",
+        parse_mode='Markdown'
+    )
+    
+    await update.message.reply_text(
+        f"✅ Ответ отправлен студенту {update.message.forward_from.first_name}",
+        reply_markup=MAIN_KEYBOARD
+    )
+
+# ==================== ОТМЕНА ====================
+
+@log_handler
+async def cancel_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Отмена текущего диалога"""
+    user_id = update.effective_user.id
+    
+    # Очищаем временные данные
+    storage.clear_exercise(user_id)
+    context.user_data.clear()
+    
+    await update.message.reply_text(
+        "❌ Действие отменено",
+        reply_markup=MAIN_KEYBOARD
+    )
+    
+    return ConversationHandler.END
+
+# ==================== НЕИЗВЕСТНЫЕ СООБЩЕНИЯ ====================
+
+@log_handler
+async def handle_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка неизвестных сообщений"""
+    user_id = update.effective_user.id
+    
+    if user_id == config.ADMIN_ID:
+        await update.message.reply_text(
+            "❓ Неизвестная команда. Используйте меню.",
+            reply_markup=MAIN_KEYBOARD
+        )
+    else:
+        # Для студентов просто игнорируем
+        pass
+
+# ==================== ОСНОВНАЯ ФУНКЦИЯ ====================
 
 def main():
     """Запуск бота"""
     
-    # создаем Application
+    logger.info("=" * 60)
+    logger.info("🚀 ЗАПУСК ENGLISH VOCABULARY BOT")
+    logger.info("=" * 60)
+    
+    # Проверка конфигурации
+    logger.info(f"👑 Admin ID: {config.ADMIN_ID}")
+    logger.info(f"🎤 Whisper available: {WHISPER_AVAILABLE}")
+    
+    # Создаем Application
     application = Application.builder().token(config.TOKEN).build()
     
-    # conversationHandler для добавления слов
-    conv_handler = ConversationHandler(
+    # ===== ОБРАБОТЧИКИ ДЛЯ ГЕНЕРАЦИИ УПРАЖНЕНИЙ =====
+    exercise_conv = ConversationHandler(
         entry_points=[
-            CommandHandler('add_word', admin_add_word),
-            MessageHandler(filters.Regex('^➕ Добавить слово$'), admin_add_word)
+            MessageHandler(filters.Regex('^🧠 Сгенерировать упражнение$') & filters.User(user_id=config.ADMIN_ID), generate_exercise_command)
         ],
         states={
-            ADD_ENGLISH: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, add_english_word)
+            WAITING_FOR_MATERIAL: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_material_input)
             ],
-            ADD_RUSSIAN: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, add_russian_translation)
+            CONFIRM_EXERCISE: [
+                MessageHandler(filters.Regex('^(✅ Отправить студентам|✏️ Редактировать|🔄 Сгенерировать заново|❌ Отмена)$'), handle_exercise_actions)
             ],
-            CHOOSE_STUDENT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, choose_student_for_word)
+            EDIT_EXERCISE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_edit_request)
             ],
-            CONFIRM_WORD: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, confirm_word_sending)
+            CHOOSE_STUDENTS_FOR_EXERCISE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, choose_students_for_exercise)
             ],
         },
         fallbacks=[
             CommandHandler('cancel', cancel_conversation),
-            MessageHandler(filters.Regex('^❌'), cancel_conversation)
+            MessageHandler(filters.Regex('^❌ Отмена$'), cancel_conversation)
         ]
     )
     
-    # Обработчики команд
+    # ===== ОБРАБОТЧИКИ ДЛЯ ОТПРАВКИ ЗАДАНИЙ =====
+    task_conv = ConversationHandler(
+        entry_points=[
+            MessageHandler(filters.Regex('^📝 Отправить задание$') & filters.User(user_id=config.ADMIN_ID), send_task_command)
+        ],
+        states={
+            CHOOSE_STUDENTS_FOR_TASK: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, choose_students_for_task)
+            ],
+            CONFIRM_TASK: [
+                MessageHandler(filters.Regex('^(✅ Да, отправить|❌ Нет, отменить)$'), confirm_task_sending)
+            ],
+        },
+        fallbacks=[
+            CommandHandler('cancel', cancel_conversation),
+            MessageHandler(filters.Regex('^🔙 Назад$'), cancel_conversation)
+        ]
+    )
+    
+    # ===== РЕГИСТРАЦИЯ ОБРАБОТЧИКОВ =====
+    
+    # Основные команды
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", help_command))
-    application.add_handler(CommandHandler("progress", progress_command))
-    application.add_handler(conv_handler)
     
-    # Команды админа
-    application.add_handler(CommandHandler("students", admin_students))
-    application.add_handler(CommandHandler("stats", admin_stats))
-    application.add_handler(MessageHandler(filters.Regex('^👥 Студенты$'), admin_students))
-    application.add_handler(MessageHandler(filters.Regex('^📊 Статистика$'), admin_stats))
+    # Кнопки меню
+    application.add_handler(MessageHandler(filters.Regex('^🎤 Аудио в текст$') & filters.User(user_id=config.ADMIN_ID), handle_audio_command))
+    application.add_handler(MessageHandler(filters.Regex('^🖼️ OCR.*$') & filters.User(user_id=config.ADMIN_ID), handle_ocr_command))
+    application.add_handler(MessageHandler(filters.Regex('^👥 Студенты$') & filters.User(user_id=config.ADMIN_ID), students_command))
     application.add_handler(MessageHandler(filters.Regex('^❓ Помощь$'), help_command))
     
-    # Кнопка для распознавания аудио
-    application.add_handler(MessageHandler(filters.Regex('^🎤 Аудио в текст$'), handle_audio))
+    # Conversation handlers
+    application.add_handler(exercise_conv)
+    application.add_handler(task_conv)
     
-    # Обработка ответов студентов
-    application.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND & ~filters.Regex('^[➕🎤👥📊📝❓❌✅👤👥]'),
-            handle_student_answer
-        )
-    )
+    # Медиа-обработчики
+    application.add_handler(MessageHandler(filters.PHOTO & filters.User(user_id=config.ADMIN_ID), handle_image))
+    application.add_handler(MessageHandler((filters.VOICE | filters.AUDIO) & filters.User(user_id=config.ADMIN_ID), handle_audio_file))
     
-    # Обработка сообщений админа к студентам (пересылка)
-    application.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND & filters.FORWARDED,
-            handle_admin_to_student
-        )
-    )
+    # Ответы админа студентам (пересланные сообщения)
+    application.add_handler(MessageHandler(filters.FORWARDED & filters.User(user_id=config.ADMIN_ID), handle_admin_reply))
     
-    # Обработчик аудио сообщений
-    application.add_handler(
-        MessageHandler(
-            filters.VOICE | filters.AUDIO,
-            handle_audio
-        )
-    )
+    # Ответы студентов
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.User(user_id=config.ADMIN_ID), handle_student_answer))
     
-
-    # Обработчик для кнопок
-    from telegram.ext import CallbackQueryHandler
-    application.add_handler(CallbackQueryHandler(button_callback))
-
-    # Кнопка OCR в меню
-    application.add_handler(MessageHandler(filters.Regex('^🖼️ OCR'), handle_ocr_command))
+    # Неизвестные сообщения
+    application.add_handler(MessageHandler(filters.ALL, handle_unknown))
     
-    # Обработчик изображений
-    application.add_handler(
-    MessageHandler(
-        filters.PHOTO & filters.User(user_id=config.ADMIN_ID),
-        handle_image
-    )
-)
-    
-    # Кнопка быстрой отправки
-    application.add_handler(MessageHandler(filters.Regex('^🎯 Быстрая отправка$'), quick_send_command))
-
-    # Кнопка для генерации заданий
-    application.add_handler(
-    MessageHandler(filters.Regex('^🧠 Сгенерировать упражнение$'), generate_word_exercise)
-)
-
-    # Запуск бота
-    print("=" * 50)
-    print("🤖 English Vocabulary Bot запущен!")
-    print(f"👑 Админ ID: {config.ADMIN_ID}")
-    
-    # Информация о Whisper
-    if WHISPER_AVAILABLE:
-        print(f"🎤 Распознавание аудио: ВКЛЮЧЕНО (модель: {config.WHISPER_MODEL_SIZE})")
-    else:
-        print("⚠️  Распознавание аудио: ОТКЛЮЧЕНО (Whisper не установлен)")
-        print("   Установите: pip install openai-whisper")
-    
-    print(f"📅 Дата: {datetime.now().strftime('%d.%m.%Y %H:%M')}")
-    print("=" * 50)
-    print("Логи:")
+    # Запуск
+    logger.info("=" * 50)
+    logger.info("🤖 Бот запущен!")
+    logger.info("=" * 50)
     
     application.run_polling(allowed_updates=Update.ALL_TYPES)
+
 
 if __name__ == '__main__':
     main()
